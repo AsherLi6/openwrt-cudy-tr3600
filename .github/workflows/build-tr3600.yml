@@ -40,17 +40,20 @@ jobs:
         working-directory: openwrt
         run: git apply "$GITHUB_WORKSPACE/cudy-tr3600-v1-fixes.patch"
 
-      - name: Add HomeProxy feed
-        working-directory: openwrt
-        run: |
-          echo 'src-git homeproxy https://github.com/immortalwrt/homeproxy.git;master' >> feeds.conf.default
-          cat feeds.conf.default
-
       - name: Update and install feeds
         working-directory: openwrt
         run: |
           scripts/feeds update -a
           scripts/feeds install -a
+
+      # immortalwrt/homeproxy is a single-package repo (Makefile at repo
+      # root); as a src-git feed it is not indexed by scripts/feeds, so
+      # clone it directly into package/ where the build system scans it.
+      - name: Clone HomeProxy package
+        working-directory: openwrt
+        run: |
+          git clone --depth 1 https://github.com/immortalwrt/homeproxy.git package/luci-app-homeproxy
+          ls package/luci-app-homeproxy/Makefile
 
       - name: Install config seed and files overlay
         working-directory: openwrt
@@ -60,6 +63,7 @@ jobs:
           cp -r "$GITHUB_WORKSPACE/rebuild/files/." files/
           chmod +x files/etc/uci-defaults/99-zh-cn-lang
           make defconfig
+          grep -E 'CONFIG_PACKAGE_(luci-app-homeproxy|luci-i18n-homeproxy|sing-box)' .config || true
           grep -q 'CONFIG_TARGET_mediatek_filogic_DEVICE_cudy_tr3600-v1=y' .config
           for p in luci luci-i18n-base-zh-cn luci-i18n-homeproxy-zh-cn \
                    luci-app-homeproxy sing-box kmod-nft-tproxy kmod-nf-tproxy \
@@ -67,6 +71,14 @@ jobs:
             grep -q "CONFIG_PACKAGE_${p}=y" .config || { echo "MISSING CONFIG_PACKAGE_${p}=y"; exit 1; }
           done
           echo "config check OK"
+
+      - name: Cache downloaded sources
+        uses: actions/cache@v4
+        with:
+          path: openwrt/dl
+          key: tr3600-dl-${{ hashFiles('rebuild/config.seed') }}
+          restore-keys: |
+            tr3600-dl-
 
       - name: Download sources
         working-directory: openwrt
