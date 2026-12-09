@@ -1,0 +1,254 @@
+#!/bin/sh
+# TR3600 v3 final: dual-network preset, applied on first boot only.
+# 2.4G TR-3600 (lan 192.168.1.0/24, Mac): CN direct, overseas via node.
+# 5G TR-3600-5G (iphone 192.168.20.0/24, iPhone): all via node, DNS 1.1.1.1.
+# No secrets here: node link, Wi-Fi password and root password are set by
+# the owner after flashing. Temporary Wi-Fi key must be changed first login.
+
+# ---------- network: iphone interface ----------
+uci -q delete network.br_iphone
+uci set network.br_iphone=device
+uci set network.br_iphone.name='br-iphone'
+uci set network.br_iphone.type='bridge'
+uci set network.br_iphone.bridge_empty='1'
+uci set network.br_iphone.mtu='1480'
+uci -q delete network.iphone
+uci set network.iphone=interface
+uci set network.iphone.device='br-iphone'
+uci set network.iphone.proto='static'
+uci set network.iphone.ipv6='0'
+uci set network.iphone.ipaddr='192.168.20.1'
+uci set network.iphone.netmask='255.255.255.0'
+uci set network.lan.ipaddr='192.168.1.1'
+uci set network.lan.netmask='255.255.255.0'
+uci commit network
+
+# ---------- dhcp ----------
+uci -q delete dhcp.iphone
+uci set dhcp.iphone=dhcp
+uci set dhcp.iphone.interface='iphone'
+uci set dhcp.iphone.start='100'
+uci set dhcp.iphone.limit='150'
+uci set dhcp.iphone.leasetime='12h'
+uci set dhcp.iphone.dynamicdhcp='1'
+uci add_list dhcp.iphone.dhcp_option='6,1.1.1.1'
+uci set dhcp.iphone.ra='disabled'
+uci set dhcp.iphone.dhcpv6='disabled'
+uci set dhcp.iphone.ndp='disabled'
+uci set dhcp.lan.ignore='0'
+uci set dhcp.lan.dynamicdhcp='1'
+uci commit dhcp
+
+# ---------- firewall: iphone zone, fail-closed (no wan forwarding) ----------
+uci -q delete firewall.iphone_zone
+uci set firewall.iphone_zone=zone
+uci set firewall.iphone_zone.name='iphone'
+uci add_list firewall.iphone_zone.network='iphone'
+uci set firewall.iphone_zone.input='DROP'
+uci set firewall.iphone_zone.output='ACCEPT'
+uci set firewall.iphone_zone.forward='DROP'
+uci set firewall.iphone_zone.masq='0'
+uci commit firewall
+
+# firewall defaults + lan->wan forwarding (Mac direct CN traffic);
+# iphone zone deliberately has NO forwarding (fail-closed)
+uci set firewall.@defaults[0].input='REJECT'
+uci set firewall.@defaults[0].output='ACCEPT'
+uci set firewall.@defaults[0].forward='REJECT'
+uci set firewall.@defaults[0].synflood_protect='1'
+uci set firewall.@defaults[0].drop_invalid='1'
+uci -q delete firewall.lan_wan
+uci set firewall.lan_wan=forwarding
+uci set firewall.lan_wan.src='lan'
+uci set firewall.lan_wan.dest='wan'
+# allow only DHCP + HomeProxy local ports from iphone zone; 53 to router blocked
+uci -q delete firewall.iphone_dhcp
+uci set firewall.iphone_dhcp=rule
+uci set firewall.iphone_dhcp.name='Allow-iPhone-DHCP'
+uci set firewall.iphone_dhcp.src='iphone'
+uci set firewall.iphone_dhcp.proto='udp'
+uci set firewall.iphone_dhcp.dest_port='67-68'
+uci set firewall.iphone_dhcp.target='ACCEPT'
+uci -q delete firewall.iphone_hp
+uci set firewall.iphone_hp=rule
+uci set firewall.iphone_hp.name='Allow-iPhone-HomeProxy'
+uci set firewall.iphone_hp.src='iphone'
+uci set firewall.iphone_hp.proto='tcp udp'
+uci set firewall.iphone_hp.dest_port='5331-5333'
+uci set firewall.iphone_hp.target='ACCEPT'
+for z in $(uci show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p"); do
+	uci set firewall.$z.mtu_fix='1'
+done
+uci commit firewall
+
+# ---------- wireless ----------
+# wait for phy registration so radio sections exist before writing
+i=0
+while [ $i -lt 10 ] && [ ! -d /sys/class/ieee80211/phy1 ]; do sleep 1; i=$((i+1)); done
+[ -s /etc/config/wireless ] || /sbin/wifi config
+uci set wireless.radio0.disabled='0'
+uci set wireless.radio0.country='CN'
+uci set wireless.radio0.channel='1'
+uci set wireless.radio0.htmode='HE20'
+uci set wireless.radio1.disabled='0'
+uci set wireless.radio1.country='CN'
+uci set wireless.radio1.channel='36'
+uci set wireless.radio1.htmode='HE80'
+uci -q delete wireless.default_radio0
+uci set wireless.default_radio0=wifi-iface
+uci set wireless.default_radio0.device='radio0'
+uci set wireless.default_radio0.mode='ap'
+uci set wireless.default_radio0.network='lan'
+uci set wireless.default_radio0.ssid='TR-3600'
+uci set wireless.default_radio0.encryption='sae-mixed'
+uci set wireless.default_radio0.key='tr3600-change-me'
+uci -q delete wireless.default_radio1
+uci set wireless.default_radio1=wifi-iface
+uci set wireless.default_radio1.device='radio1'
+uci set wireless.default_radio1.mode='ap'
+uci set wireless.default_radio1.network='iphone'
+uci set wireless.default_radio1.ssid='TR-3600-5G'
+uci set wireless.default_radio1.encryption='sae-mixed'
+uci set wireless.default_radio1.key='tr3600-change-me'
+uci commit wireless
+
+# ---------- HomeProxy: custom routing preset ----------
+uci set homeproxy.config.routing_mode='custom'
+uci set homeproxy.config.routing_port=''
+uci set homeproxy.config.proxy_mode='redirect_tproxy'
+uci set homeproxy.config.ipv6_support='0'
+uci set homeproxy.control.lan_proxy_mode='disabled'
+uci -q delete homeproxy.control.listen_interfaces
+uci -q delete homeproxy.control.bind_interface
+
+# routing node main: node field left empty until owner imports the node;
+# after import, select it in LuCI (Routing Nodes -> main -> Node).
+uci -q delete homeproxy.main
+uci set homeproxy.main=routing_node
+uci set homeproxy.main.label='main'
+uci set homeproxy.main.enabled='1'
+uci set homeproxy.main.outbound='direct-out'
+
+# rule sets
+uci -q delete homeproxy.geosite_cn
+uci set homeproxy.geosite_cn=ruleset
+uci set homeproxy.geosite_cn.label='geosite-cn'
+uci set homeproxy.geosite_cn.enabled='1'
+uci set homeproxy.geosite_cn.type='remote'
+uci set homeproxy.geosite_cn.format='binary'
+uci set homeproxy.geosite_cn.url='https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs'
+uci set homeproxy.geosite_cn.outbound='main'
+uci set homeproxy.geosite_cn.update_interval='1d'
+uci -q delete homeproxy.geoip_cn
+uci set homeproxy.geoip_cn=ruleset
+uci set homeproxy.geoip_cn.label='geoip-cn'
+uci set homeproxy.geoip_cn.enabled='1'
+uci set homeproxy.geoip_cn.type='remote'
+uci set homeproxy.geoip_cn.format='binary'
+uci set homeproxy.geoip_cn.url='https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs'
+uci set homeproxy.geoip_cn.outbound='main'
+uci set homeproxy.geoip_cn.update_interval='1d'
+
+# DNS servers
+uci -q delete homeproxy.direct_dns
+uci set homeproxy.direct_dns=dns_server
+uci set homeproxy.direct_dns.label='direct_dns'
+uci set homeproxy.direct_dns.enabled='1'
+uci set homeproxy.direct_dns.type='udp'
+uci set homeproxy.direct_dns.server='223.5.5.5'
+uci set homeproxy.direct_dns.outbound='direct-out'
+uci -q delete homeproxy.remote_dns
+uci set homeproxy.remote_dns=dns_server
+uci set homeproxy.remote_dns.label='remote_dns'
+uci set homeproxy.remote_dns.enabled='1'
+uci set homeproxy.remote_dns.type='https'
+uci set homeproxy.remote_dns.server='1.1.1.1'
+uci set homeproxy.remote_dns.path='/dns-query'
+uci set homeproxy.remote_dns.outbound='main'
+
+# DNS settings
+uci set homeproxy.dns.default_server='remote_dns'
+uci set homeproxy.dns.dns_strategy='ipv4_only'
+uci set homeproxy.dns.disable_cache='0'
+
+# DNS rules (order matters)
+uci -q delete homeproxy.iphone_dns
+uci set homeproxy.iphone_dns=dns_rule
+uci set homeproxy.iphone_dns.label='iphone_dns'
+uci set homeproxy.iphone_dns.enabled='1'
+uci add_list homeproxy.iphone_dns.source_ip_cidr='192.168.20.0/24'
+uci set homeproxy.iphone_dns.server='remote_dns'
+uci -q delete homeproxy.mac_cn_dns
+uci set homeproxy.mac_cn_dns=dns_rule
+uci set homeproxy.mac_cn_dns.label='mac_cn_dns'
+uci set homeproxy.mac_cn_dns.enabled='1'
+uci add_list homeproxy.mac_cn_dns.rule_set='geosite_cn'
+uci set homeproxy.mac_cn_dns.server='direct_dns'
+
+# routing settings
+uci set homeproxy.routing.default_outbound='main'
+uci set homeproxy.routing.default_outbound_dns='direct_dns'
+uci set homeproxy.routing.domain_strategy='ipv4_only'
+
+# routing rules (order matters)
+# block QUIC first: forces App Store to HTTPS/TCP instead of UDP 443 stalls
+uci -q delete homeproxy.block_quic
+uci set homeproxy.block_quic=routing_rule
+uci set homeproxy.block_quic.label='block_quic'
+uci set homeproxy.block_quic.enabled='1'
+uci set homeproxy.block_quic.mode='default'
+uci set homeproxy.block_quic.network='udp'
+uci add_list homeproxy.block_quic.protocol='quic'
+uci add_list homeproxy.block_quic.port='443'
+uci set homeproxy.block_quic.outbound='block-out'
+uci -q delete homeproxy.iphone_global
+uci set homeproxy.iphone_global=routing_rule
+uci set homeproxy.iphone_global.label='iphone_global'
+uci set homeproxy.iphone_global.enabled='1'
+uci add_list homeproxy.iphone_global.source_ip_cidr='192.168.20.0/24'
+uci set homeproxy.iphone_global.outbound='main'
+uci -q delete homeproxy.private_direct
+uci set homeproxy.private_direct=routing_rule
+uci set homeproxy.private_direct.label='private_direct'
+uci set homeproxy.private_direct.enabled='1'
+uci add_list homeproxy.private_direct.ip_cidr='192.168.0.0/16'
+uci add_list homeproxy.private_direct.ip_cidr='10.0.0.0/8'
+uci add_list homeproxy.private_direct.ip_cidr='172.16.0.0/12'
+uci add_list homeproxy.private_direct.ip_cidr='127.0.0.0/8'
+uci set homeproxy.private_direct.outbound='direct-out'
+uci -q delete homeproxy.mac_cn_domain
+uci set homeproxy.mac_cn_domain=routing_rule
+uci set homeproxy.mac_cn_domain.label='mac_cn_domain'
+uci set homeproxy.mac_cn_domain.enabled='1'
+uci add_list homeproxy.mac_cn_domain.source_ip_cidr='192.168.1.0/24'
+uci add_list homeproxy.mac_cn_domain.rule_set='geosite_cn'
+uci set homeproxy.mac_cn_domain.outbound='direct-out'
+uci -q delete homeproxy.mac_cn_ip
+uci set homeproxy.mac_cn_ip=routing_rule
+uci set homeproxy.mac_cn_ip.label='mac_cn_ip'
+uci set homeproxy.mac_cn_ip.enabled='1'
+uci add_list homeproxy.mac_cn_ip.source_ip_cidr='192.168.1.0/24'
+uci add_list homeproxy.mac_cn_ip.rule_set='geoip_cn'
+uci set homeproxy.mac_cn_ip.outbound='direct-out'
+uci commit homeproxy
+
+# traffic statistics on, watchcat installed but left disabled
+uci set nlbwmon.@nlbwmon[0].refresh_interval='30s' 2>/dev/null
+uci commit nlbwmon 2>/dev/null
+
+# Argon theme as default UI
+uci set luci.main.mediaurlbase='/luci-static/argon'
+uci commit luci
+
+# watchcat off by default (avoid reboot loop before node import)
+uci -q set watchcat.@watchcat[0].enabled='0' 2>/dev/null
+uci -q commit watchcat 2>/dev/null
+# nlbwmon database in RAM to avoid flash wear
+uci -q set nlbwmon.@nlbwmon[0].database_directory='/tmp/nlbwmon' 2>/dev/null
+uci -q commit nlbwmon 2>/dev/null
+# flow offloading must stay off or it bypasses tproxy hooks
+uci set firewall.@defaults[0].flow_offloading='0'
+uci set firewall.@defaults[0].flow_offloading_hw='0'
+uci commit firewall
+
+exit 0
