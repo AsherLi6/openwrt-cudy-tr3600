@@ -66,6 +66,13 @@ jobs:
           ls package/luci-app-homeproxy/Makefile
           git -C package/luci-app-homeproxy rev-parse HEAD | tee -a ../build-info.txt
 
+      - name: Clone Argon theme packages
+        working-directory: openwrt
+        run: |
+          git clone --depth 1 https://github.com/jerrykuku/luci-theme-argon.git package/luci-theme-argon
+          git clone --depth 1 https://github.com/jerrykuku/luci-app-argon-config.git package/luci-app-argon-config
+          ls package/luci-theme-argon/Makefile package/luci-app-argon-config/Makefile
+
       - name: Install config seed and files overlay
         working-directory: openwrt
         run: |
