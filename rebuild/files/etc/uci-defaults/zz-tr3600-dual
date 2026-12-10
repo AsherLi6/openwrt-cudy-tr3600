@@ -1,5 +1,5 @@
 #!/bin/sh
-# TR3600 v3 final: dual-network preset, applied on first boot only.
+# TR3600 v4 final: dual-network preset, applied on first boot only.
 # 2.4G TR-3600 (lan 192.168.1.0/24, Mac): CN direct, overseas via node.
 # 5G TR-3600-5G (iphone 192.168.20.0/24, iPhone): all via node, DNS 1.1.1.1.
 # No secrets here: node link, Wi-Fi password and root password are set by
@@ -27,6 +27,7 @@ uci commit network
 uci -q delete dhcp.iphone
 uci set dhcp.iphone=dhcp
 uci set dhcp.iphone.interface='iphone'
+uci set dhcp.iphone.ignore='0'
 uci set dhcp.iphone.start='100'
 uci set dhcp.iphone.limit='150'
 uci set dhcp.iphone.leasetime='12h'
@@ -61,7 +62,7 @@ uci -q delete firewall.lan_wan
 uci set firewall.lan_wan=forwarding
 uci set firewall.lan_wan.src='lan'
 uci set firewall.lan_wan.dest='wan'
-# allow only DHCP + HomeProxy local ports from iphone zone; 53 to router blocked
+# allow only DHCP + DNS + HomeProxy local ports from iphone zone
 uci -q delete firewall.iphone_dhcp
 uci set firewall.iphone_dhcp=rule
 uci set firewall.iphone_dhcp.name='Allow-iPhone-DHCP'
@@ -69,6 +70,13 @@ uci set firewall.iphone_dhcp.src='iphone'
 uci set firewall.iphone_dhcp.proto='udp'
 uci set firewall.iphone_dhcp.dest_port='67-68'
 uci set firewall.iphone_dhcp.target='ACCEPT'
+uci -q delete firewall.dns_iphone
+uci set firewall.dns_iphone=rule
+uci set firewall.dns_iphone.name='dns_iphone'
+uci set firewall.dns_iphone.src='iphone'
+uci set firewall.dns_iphone.proto='udp'
+uci set firewall.dns_iphone.dest_port='53'
+uci set firewall.dns_iphone.target='ACCEPT'
 uci -q delete firewall.iphone_hp
 uci set firewall.iphone_hp=rule
 uci set firewall.iphone_hp.name='Allow-iPhone-HomeProxy'
@@ -100,7 +108,7 @@ uci set wireless.default_radio0.device='radio0'
 uci set wireless.default_radio0.mode='ap'
 uci set wireless.default_radio0.network='lan'
 uci set wireless.default_radio0.ssid='TR-3600'
-uci set wireless.default_radio0.encryption='sae-mixed'
+uci set wireless.default_radio0.encryption='psk2'
 uci set wireless.default_radio0.key='tr3600-change-me'
 uci -q delete wireless.default_radio1
 uci set wireless.default_radio1=wifi-iface
@@ -108,7 +116,7 @@ uci set wireless.default_radio1.device='radio1'
 uci set wireless.default_radio1.mode='ap'
 uci set wireless.default_radio1.network='iphone'
 uci set wireless.default_radio1.ssid='TR-3600-5G'
-uci set wireless.default_radio1.encryption='sae-mixed'
+uci set wireless.default_radio1.encryption='psk2'
 uci set wireless.default_radio1.key='tr3600-change-me'
 uci commit wireless
 
@@ -134,20 +142,16 @@ uci -q delete homeproxy.geosite_cn
 uci set homeproxy.geosite_cn=ruleset
 uci set homeproxy.geosite_cn.label='geosite-cn'
 uci set homeproxy.geosite_cn.enabled='1'
-uci set homeproxy.geosite_cn.type='remote'
+uci set homeproxy.geosite_cn.type='local'
 uci set homeproxy.geosite_cn.format='binary'
-uci set homeproxy.geosite_cn.url='https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs'
-uci set homeproxy.geosite_cn.outbound='main'
-uci set homeproxy.geosite_cn.update_interval='1d'
+uci set homeproxy.geosite_cn.path='/etc/homeproxy/ruleset/geosite-cn.srs'
 uci -q delete homeproxy.geoip_cn
 uci set homeproxy.geoip_cn=ruleset
 uci set homeproxy.geoip_cn.label='geoip-cn'
 uci set homeproxy.geoip_cn.enabled='1'
-uci set homeproxy.geoip_cn.type='remote'
+uci set homeproxy.geoip_cn.type='local'
 uci set homeproxy.geoip_cn.format='binary'
-uci set homeproxy.geoip_cn.url='https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs'
-uci set homeproxy.geoip_cn.outbound='main'
-uci set homeproxy.geoip_cn.update_interval='1d'
+uci set homeproxy.geoip_cn.path='/etc/homeproxy/ruleset/geoip-cn.srs'
 
 # DNS servers
 uci -q delete homeproxy.direct_dns
@@ -200,7 +204,9 @@ uci set homeproxy.block_quic.mode='default'
 uci set homeproxy.block_quic.network='udp'
 uci add_list homeproxy.block_quic.protocol='quic'
 uci add_list homeproxy.block_quic.port='443'
-uci set homeproxy.block_quic.outbound='block-out'
+uci set homeproxy.block_quic.action='reject'
+uci set homeproxy.block_quic.reject_method='default'
+uci set homeproxy.block_quic.reject_no_drop='1'
 uci -q delete homeproxy.iphone_global
 uci set homeproxy.iphone_global=routing_rule
 uci set homeproxy.iphone_global.label='iphone_global'
