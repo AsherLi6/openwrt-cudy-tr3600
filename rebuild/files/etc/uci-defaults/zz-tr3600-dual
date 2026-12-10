@@ -38,7 +38,15 @@ uci set dhcp.iphone.dhcpv6='disabled'
 uci set dhcp.iphone.ndp='disabled'
 uci set dhcp.lan.ignore='0'
 uci set dhcp.lan.dynamicdhcp='1'
+# boot-window DNS fail-closed: dnsmasq must not use upstream resolv.conf
+# before HomeProxy starts; HomeProxy (custom mode) injects
+# no-resolv + server=127.0.0.1#5333 itself, so this is compatible.
+# Cost: while HomeProxy is down, router/NTP hostname resolution fails.
+uci set dhcp.@dnsmasq[0].noresolv='1'
+uci -q set network.wan.peerdns='0'
+uci -q set network.wan6.peerdns='0'
 uci commit dhcp
+uci commit network
 
 # ---------- firewall: iphone zone, fail-closed (no wan forwarding) ----------
 uci -q delete firewall.iphone_zone
@@ -51,12 +59,11 @@ uci set firewall.iphone_zone.forward='DROP'
 uci set firewall.iphone_zone.masq='0'
 uci commit firewall
 
-# firewall defaults; NO lan->wan forwarding either (Mac fail-closed):
-# all Mac traffic is hijacked by HomeProxy and re-emitted by sing-box
-# from the router itself (direct-out), so forwarding is not needed.
-# If HomeProxy stops, Mac overseas traffic dies instead of leaking
-# direct via the home broadband. Cost: Mac cannot reach upstream
-# devices (e.g. Xiaomi 192.168.31.1) through the TR3600.
+# firewall defaults; NO blanket lan->wan forwarding (Mac fail-closed):
+# public destinations are hijacked by HomeProxy and re-emitted by
+# sing-box from the router itself; if HomeProxy stops they die instead
+# of leaking direct. Only RFC1918 destinations may forward lan->wan
+# (upstream Xiaomi admin, travel upstream), via rule below.
 # iphone zone likewise has NO forwarding (fail-closed).
 uci set firewall.@defaults[0].input='REJECT'
 uci set firewall.@defaults[0].output='ACCEPT'
@@ -68,7 +75,31 @@ for s in $(uci show firewall | sed -n "s/^firewall\.\([^.]*\)\.src='lan'$/\1/p")
 	[ "$(uci -q get firewall.$s)" = forwarding ] && \
 	[ "$(uci -q get firewall.$s.dest)" = wan ] && uci -q delete firewall.$s
 done
-# allow only DHCP + DNS + HomeProxy local ports from iphone zone
+uci -q delete firewall.lan_private_wan
+uci set firewall.lan_private_wan=rule
+uci set firewall.lan_private_wan.name='Allow-Lan-Private-Wan'
+uci set firewall.lan_private_wan.src='lan'
+uci set firewall.lan_private_wan.dest='wan'
+uci set firewall.lan_private_wan.proto='all'
+uci add_list firewall.lan_private_wan.dest_ip='10.0.0.0/8'
+uci add_list firewall.lan_private_wan.dest_ip='172.16.0.0/12'
+uci add_list firewall.lan_private_wan.dest_ip='192.168.0.0/16'
+uci set firewall.lan_private_wan.target='ACCEPT'
+# break-glass: disabled by default; enable manually in LuCI only for
+# hotel captive portal / troubleshooting, then disable again.
+uci -q delete firewall.break_glass
+uci set firewall.break_glass=rule
+uci set firewall.break_glass.name='BreakGlass-Lan-Wan'
+uci set firewall.break_glass.src='lan'
+uci set firewall.break_glass.dest='wan'
+uci set firewall.break_glass.proto='all'
+uci set firewall.break_glass.target='ACCEPT'
+uci set firewall.break_glass.enabled='0'
+# allow only DHCP + DNS + HomeProxy local ports from iphone zone.
+# DNS: HomeProxy dstnat-redirects udp/53 to dnsmasq (no tproxy mark;
+# mangle chain returns early for dport 53), so this accept is required
+# or iPhone DNS dies. Narrowed to the router address: after REDIRECT
+# the destination is the ingress interface address 192.168.20.1.
 uci -q delete firewall.iphone_dhcp
 uci set firewall.iphone_dhcp=rule
 uci set firewall.iphone_dhcp.name='Allow-iPhone-DHCP'
@@ -81,21 +112,23 @@ uci set firewall.dns_iphone=rule
 uci set firewall.dns_iphone.name='dns_iphone'
 uci set firewall.dns_iphone.src='iphone'
 uci set firewall.dns_iphone.proto='udp'
+uci set firewall.dns_iphone.dest_ip='192.168.20.1'
 uci set firewall.dns_iphone.dest_port='53'
 uci set firewall.dns_iphone.target='ACCEPT'
+# TCP redirect rewrites dest port to 5331 only; 5332 is UDP tproxy
+# (covered by mark rule below), 5333 is dnsmasq->sing-box on lo.
 uci -q delete firewall.iphone_hp
 uci set firewall.iphone_hp=rule
 uci set firewall.iphone_hp.name='Allow-iPhone-HomeProxy'
 uci set firewall.iphone_hp.src='iphone'
-uci set firewall.iphone_hp.proto='tcp udp'
-uci set firewall.iphone_hp.dest_port='5331-5333'
+uci set firewall.iphone_hp.proto='tcp'
+uci set firewall.iphone_hp.dest_port='5331'
 uci set firewall.iphone_hp.target='ACCEPT'
 # UDP tproxy packets enter the input chain with their ORIGINAL dest
-# addr/port (only TCP redirect rewrites to 5331), so the port rule
-# above does not cover them and iphone input DROP would eat all
-# iPhone UDP except DNS. HomeProxy marks tproxied UDP with fwmark
-# 101 (infra tproxy_mark default; firewall_post.ut sets it in
-# mangle prerouting and adds no input accept), so accept by mark.
+# addr/port, so port rules do not cover them and iphone input DROP
+# would eat all iPhone UDP except DNS. HomeProxy marks tproxied UDP
+# with fwmark 101 (infra tproxy_mark default; firewall_post.ut sets it
+# in mangle prerouting and adds no input accept), so accept by mark.
 uci -q delete firewall.iphone_tproxy
 uci set firewall.iphone_tproxy=rule
 uci set firewall.iphone_tproxy.name='Allow-iPhone-Tproxy-UDP'
