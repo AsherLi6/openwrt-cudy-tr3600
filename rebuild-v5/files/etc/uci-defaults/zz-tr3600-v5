@@ -102,6 +102,43 @@ uci set firewall.admin_block.src='lan'
 uci set firewall.admin_block.proto='tcp'
 uci set firewall.admin_block.dest_port='80 443 22'
 uci set firewall.admin_block.target='DROP'
+
+# DNS input explicitly allowed (Nikki hijacks it to mihomo); a missing
+# 53 accept once killed iPhone DNS in v4. UDP tproxy/redirect ports
+# likewise accepted so input policy can never eat UDP silently.
+uci -q delete firewall.allow_dns
+uci set firewall.allow_dns=rule
+uci set firewall.allow_dns.name='Allow-DNS-Input'
+uci set firewall.allow_dns.src='lan'
+uci set firewall.allow_dns.proto='udp tcp'
+uci set firewall.allow_dns.dest_ip='192.168.1.1'
+uci set firewall.allow_dns.dest_port='53'
+uci set firewall.allow_dns.target='ACCEPT'
+uci -q delete firewall.allow_nikki
+uci set firewall.allow_nikki=rule
+uci set firewall.allow_nikki.name='Allow-Nikki-Redirect'
+uci set firewall.allow_nikki.src='lan'
+uci set firewall.allow_nikki.proto='tcp'
+uci set firewall.allow_nikki.dest_port='7891'
+uci set firewall.allow_nikki.target='ACCEPT'
+uci -q delete firewall.allow_nikki_tproxy
+uci set firewall.allow_nikki_tproxy=rule
+uci set firewall.allow_nikki_tproxy.name='Allow-Nikki-Tproxy-UDP'
+uci set firewall.allow_nikki_tproxy.src='lan'
+uci set firewall.allow_nikki_tproxy.proto='udp'
+uci set firewall.allow_nikki_tproxy.mark='128'
+uci set firewall.allow_nikki_tproxy.target='ACCEPT'
+# IPv6 forwarding explicitly dropped (defaults already REJECT)
+uci -q delete firewall.block_ipv6_fwd
+uci set firewall.block_ipv6_fwd=rule
+uci set firewall.block_ipv6_fwd.name='Block-IPv6-Forward'
+uci set firewall.block_ipv6_fwd.family='ipv6'
+uci set firewall.block_ipv6_fwd.src='lan'
+uci set firewall.block_ipv6_fwd.dest='wan'
+uci set firewall.block_ipv6_fwd.proto='all'
+uci set firewall.block_ipv6_fwd.target='DROP'
+uci commit firewall
+
 for z in $(uci show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p"); do
 	uci set firewall.$z.mtu_fix='1'
 done
