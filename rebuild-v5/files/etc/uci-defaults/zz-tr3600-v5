@@ -1,0 +1,170 @@
+#!/bin/sh
+# TR3600 v5: single SSID, per-device policy preset, first boot only.
+# iPhone 192.168.1.20 / Watch 192.168.1.21: true global via node.
+# Mac 192.168.1.10: rule mode. Unknown devices: all via node.
+# No secrets here: node, Wi-Fi key, root password and real MACs are
+# filled in by the owner after flashing. Nikki ships disabled until
+# the node is imported; fail-closed firewall means no direct leak
+# in the meantime (only private destinations forward to wan).
+
+# ---------- network: single lan, IPv6 off at the source ----------
+uci set network.lan.ipaddr='192.168.1.1'
+uci set network.lan.netmask='255.255.255.0'
+uci set network.lan.ipv6='0'
+uci -q set network.wan.peerdns='0'
+uci -q set network.wan6.disabled='1'
+uci -q set network.wan6.peerdns='0'
+uci commit network
+
+# ---------- dhcp: pool + static lease placeholders ----------
+uci set dhcp.lan.ignore='0'
+uci set dhcp.lan.dynamicdhcp='1'
+uci set dhcp.lan.start='100'
+uci set dhcp.lan.limit='150'
+uci set dhcp.lan.leasetime='12h'
+uci set dhcp.lan.ra='disabled'
+uci set dhcp.lan.dhcpv6='disabled'
+uci set dhcp.lan.ndp='disabled'
+# boot-window DNS fail-closed: dnsmasq must not use upstream
+# resolv.conf before Nikki starts; Nikki hijacks LAN DNS itself.
+uci set dhcp.@dnsmasq[0].noresolv='1'
+# placeholder MACs: replace with real device MACs after flashing
+# (LuCI -> Network -> DHCP and DNS -> Static Leases).
+for d in "mac 00:00:00:00:00:10 192.168.1.10" \
+         "iphone 00:00:00:00:00:20 192.168.1.20" \
+         "watch 00:00:00:00:00:21 192.168.1.21"; do
+	set -- $d
+	uci -q delete dhcp.host_$1
+	uci set dhcp.host_$1=host
+	uci set dhcp.host_$1.name="$1"
+	uci set dhcp.host_$1.mac="$2"
+	uci set dhcp.host_$1.ip="$3"
+done
+uci commit dhcp
+
+# ---------- firewall: fail-closed ----------
+# No blanket lan->wan forwarding: public destinations are hijacked
+# by Nikki and re-emitted by mihomo from the router itself; if Nikki
+# stops they die instead of leaking direct. Only RFC1918
+# destinations may forward lan->wan (upstream Xiaomi admin, travel
+# upstream). Break-glass rule ships disabled for captive portals.
+uci set firewall.@defaults[0].input='REJECT'
+uci set firewall.@defaults[0].output='ACCEPT'
+uci set firewall.@defaults[0].forward='REJECT'
+uci set firewall.@defaults[0].synflood_protect='1'
+uci set firewall.@defaults[0].drop_invalid='1'
+uci set firewall.@defaults[0].flow_offloading='0'
+uci set firewall.@defaults[0].flow_offloading_hw='0'
+for s in $(uci show firewall | sed -n "s/^firewall\.\([^.]*\)\.src='lan'$/\1/p"); do
+	[ "$(uci -q get firewall.$s)" = forwarding ] && \
+	[ "$(uci -q get firewall.$s.dest)" = wan ] && uci -q delete firewall.$s
+done
+uci -q delete firewall.lan_private_wan
+uci set firewall.lan_private_wan=rule
+uci set firewall.lan_private_wan.name='Allow-Lan-Private-Wan'
+uci set firewall.lan_private_wan.src='lan'
+uci set firewall.lan_private_wan.dest='wan'
+uci set firewall.lan_private_wan.proto='all'
+uci add_list firewall.lan_private_wan.dest_ip='10.0.0.0/8'
+uci add_list firewall.lan_private_wan.dest_ip='172.16.0.0/12'
+uci add_list firewall.lan_private_wan.dest_ip='192.168.0.0/16'
+uci set firewall.lan_private_wan.target='ACCEPT'
+uci -q delete firewall.break_glass
+uci set firewall.break_glass=rule
+uci set firewall.break_glass.name='BreakGlass-Lan-Wan'
+uci set firewall.break_glass.src='lan'
+uci set firewall.break_glass.dest='wan'
+uci set firewall.break_glass.proto='all'
+uci set firewall.break_glass.target='ACCEPT'
+uci set firewall.break_glass.enabled='0'
+# DoT 853 blocked lan->wan (TCP+UDP): no encrypted-DNS side channel
+uci -q delete firewall.block_dot
+uci set firewall.block_dot=rule
+uci set firewall.block_dot.name='Block-DoT-853'
+uci set firewall.block_dot.src='lan'
+uci set firewall.block_dot.dest='wan'
+uci set firewall.block_dot.proto='tcp udp'
+uci set firewall.block_dot.dest_port='853'
+uci set firewall.block_dot.target='DROP'
+# router admin (LuCI/SSH) only from the Mac fixed IP
+uci -q delete firewall.admin_mac
+uci set firewall.admin_mac=rule
+uci set firewall.admin_mac.name='Allow-Admin-Mac'
+uci set firewall.admin_mac.src='lan'
+uci set firewall.admin_mac.src_ip='192.168.1.10'
+uci set firewall.admin_mac.proto='tcp'
+uci set firewall.admin_mac.dest_port='80 443 22'
+uci set firewall.admin_mac.target='ACCEPT'
+uci -q delete firewall.admin_block
+uci set firewall.admin_block=rule
+uci set firewall.admin_block.name='Block-Admin-Others'
+uci set firewall.admin_block.src='lan'
+uci set firewall.admin_block.proto='tcp'
+uci set firewall.admin_block.dest_port='80 443 22'
+uci set firewall.admin_block.target='DROP'
+for z in $(uci show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p"); do
+	uci set firewall.$z.mtu_fix='1'
+done
+uci commit firewall
+
+# ---------- wireless: one SSID on both bands ----------
+i=0
+while [ $i -lt 10 ] && [ ! -d /sys/class/ieee80211/phy1 ]; do sleep 1; i=$((i+1)); done
+[ -s /etc/config/wireless ] || /sbin/wifi config
+uci set wireless.radio0.disabled='0'
+uci set wireless.radio0.country='CN'
+uci set wireless.radio0.channel='1'
+uci set wireless.radio0.htmode='HE20'
+uci set wireless.radio1.disabled='0'
+uci set wireless.radio1.country='CN'
+uci set wireless.radio1.channel='36'
+uci set wireless.radio1.htmode='HE80'
+for r in radio0 radio1; do
+	uci -q delete wireless.default_$r
+	uci set wireless.default_$r=wifi-iface
+	uci set wireless.default_$r.device="$r"
+	uci set wireless.default_$r.mode='ap'
+	uci set wireless.default_$r.network='lan'
+	uci set wireless.default_$r.ssid='TR3600'
+	uci set wireless.default_$r.encryption='psk2'
+	uci set wireless.default_$r.key='tr3600-change-me'
+	# MAC allowlist placeholder: fill real MACs after flashing, then
+	# set macfilter='allow' and add maclist entries (LuCI wireless
+	# advanced settings). Ships disabled so the owner is not locked
+	# out before the real MACs are known.
+	uci set wireless.default_$r.macfilter='disable'
+done
+uci commit wireless
+
+# ---------- Nikki: safety defaults, disabled until node import ----------
+uci set nikki.config.enabled='0'
+uci set nikki.config.profile='file:tr3600-v5.yaml'
+uci set nikki.config.test_profile='1'
+uci set nikki.mixin.mode='rule'
+uci set nikki.mixin.ipv6='0'
+uci set nikki.mixin.dns_ipv6='0'
+uci set nikki.mixin.dns_mode='fake-ip'
+uci set nikki.mixin.fake_ip_filter='1'
+uci set nikki.mixin.sniffer_sniff='1'
+uci set nikki.mixin.allow_lan='1'
+uci set nikki.proxy.enabled='1'
+uci set nikki.proxy.tcp_mode='redirect'
+uci set nikki.proxy.udp_mode='tun'
+uci set nikki.proxy.ipv4_dns_hijack='1'
+uci set nikki.proxy.ipv6_dns_hijack='0'
+uci set nikki.proxy.ipv4_proxy='1'
+uci set nikki.proxy.ipv6_proxy='0'
+uci set nikki.proxy.bypass_china_mainland_ip='0'
+uci set nikki.proxy.bypass_china_mainland_ip6='0'
+uci commit nikki
+
+# ---------- misc carried over from v4 ----------
+uci set luci.main.mediaurlbase='/luci-static/argon'
+uci commit luci
+uci -q set watchcat.@watchcat[0].enabled='0' 2>/dev/null
+uci -q commit watchcat 2>/dev/null
+uci -q set nlbwmon.@nlbwmon[0].database_directory='/tmp/nlbwmon' 2>/dev/null
+uci -q set nlbwmon.@nlbwmon[0].refresh_interval='30s' 2>/dev/null
+uci -q commit nlbwmon 2>/dev/null
+
+exit 0
