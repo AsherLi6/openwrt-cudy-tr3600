@@ -23,6 +23,14 @@ geodata-mode: true
 geo-auto-update: true
 geo-update-interval: 24
 
+# DNS three-way separation (community consensus, CatEacc/heimian):
+# 1. default-nameserver: bootstrap only, resolves DoH hostnames.
+# 2. proxy-server-nameserver: resolves the NODE server domain only,
+#    never used for business domains, so local DNS answers cannot
+#    pollute the residential-exit profile.
+# 3. nameserver / nameserver-policy: business domains, overseas via
+#    remote DoH through the node (respect-rules), CN/private via CN DoH.
+# direct-nameserver serves DIRECT-judged domains only.
 dns:
   enable: true
   listen: 0.0.0.0:1053
@@ -32,13 +40,20 @@ dns:
   fake-ip-filter:
     - "*.lan"
     - "*.local"
+    - "+.lan"
+    - "+.local"
     - "push.apple.com"
     - "geosite:cn"
+    - "geosite:private"
   default-nameserver:
     - 223.5.5.5
     - 223.6.6.6
   proxy-server-nameserver:
     - https://223.5.5.5/dns-query
+    - https://223.6.6.6/dns-query
+  direct-nameserver:
+    - https://223.5.5.5/dns-query
+    - https://223.6.6.6/dns-query
   nameserver:
     - https://1.1.1.1/dns-query
     - https://8.8.8.8/dns-query
@@ -46,6 +61,9 @@ dns:
     "geosite:private,cn":
       - https://223.5.5.5/dns-query
       - https://223.6.6.6/dns-query
+    "+.anthropic.com,+.claude.ai,+.claude.com,+.claudeusercontent.com,+.claudemcpclient.com,+.claudemcpcontent.com":
+      - https://1.1.1.1/dns-query
+      - https://8.8.8.8/dns-query
     "geosite:geolocation-!cn":
       - https://1.1.1.1/dns-query
       - https://8.8.8.8/dns-query
@@ -90,21 +108,52 @@ proxy-groups:
       - "NODE"
 
 sub-rules:
-  # iPhone/Watch: true global. Only QUIC is rejected (forces TCP),
-  # everything else, including third-party resources, goes via node.
+  # iPhone/Watch: true global. QUIC rejected (forces TCP), STUN
+  # rejected (no WebRTC side channel), NTP pinned via node so the
+  # time source never exposes the home network. Everything else,
+  # including third-party resources, goes via node.
   iphone-global:
     - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+    - AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT
+    - AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT
+    - AND,((NETWORK,UDP),(DST-PORT,123)),PROXY
     - MATCH,PROXY
-  # Mac: rule mode. Overseas-priority suffixes first so they can never
-  # be judged CN-direct, then CN direct, everything else via node.
+  # Mac: rule mode. Anthropic family pinned first (exact suffixes,
+  # no keyword matching), then overseas-priority suffixes, then CN
+  # direct, everything else via node. Nothing overseas can be
+  # judged CN-direct.
   mac-rule:
     - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+    - AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT
+    - AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT
+    - AND,((NETWORK,UDP),(DST-PORT,123)),PROXY
+    # Anthropic family + companions (exact suffixes)
+    - DOMAIN-SUFFIX,anthropic.com,PROXY
+    - DOMAIN-SUFFIX,claude.ai,PROXY
+    - DOMAIN-SUFFIX,claude.com,PROXY
+    - DOMAIN-SUFFIX,claudeusercontent.com,PROXY
+    - DOMAIN-SUFFIX,claudemcpclient.com,PROXY
+    - DOMAIN-SUFFIX,claudemcpcontent.com,PROXY
+    - DOMAIN-SUFFIX,clau.de,PROXY
+    - DOMAIN-SUFFIX,hcaptcha.com,PROXY
+    - DOMAIN-SUFFIX,intercom.io,PROXY
+    - DOMAIN-SUFFIX,intercomcdn.com,PROXY
+    - DOMAIN,browser-intake-us5-datadoghq.com,PROXY
+    - DOMAIN,http-intake.logs.us5.datadoghq.com,PROXY
+    - DOMAIN-SUFFIX,datadoghq.com,PROXY
+    - DOMAIN-SUFFIX,sentry.io,PROXY
+    - DOMAIN-SUFFIX,statsig.com,PROXY
+    - DOMAIN-SUFFIX,statsigapi.net,PROXY
+    - DOMAIN-SUFFIX,withpersona.com,PROXY
+    - DOMAIN-SUFFIX,googleapis.com,PROXY
+    - DOMAIN-SUFFIX,gstatic.com,PROXY
+    # Anthropic IP range, for pure-IP connections the sniffer missed
+    - IP-CIDR,160.79.104.0/21,PROXY,no-resolve
+    # overseas priority
     - DOMAIN-SUFFIX,google.com,PROXY
     - DOMAIN-SUFFIX,youtube.com,PROXY
     - DOMAIN-SUFFIX,chatgpt.com,PROXY
     - DOMAIN-SUFFIX,openai.com,PROXY
-    - DOMAIN-SUFFIX,claude.ai,PROXY
-    - DOMAIN-SUFFIX,anthropic.com,PROXY
     - DOMAIN-SUFFIX,github.com,PROXY
     - DOMAIN-SUFFIX,githubusercontent.com,PROXY
     - GEOSITE,cn,DIRECT

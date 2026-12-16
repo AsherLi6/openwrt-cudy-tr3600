@@ -1,0 +1,3 @@
+# TR3600 v5: exit-drift self-check every 10 minutes.
+# Logs only until /etc/tr3600-expected-exit is filled by the owner.
+*/10 * * * * sh /etc/tr3600-selfcheck.sh >/dev/null 2>&1
