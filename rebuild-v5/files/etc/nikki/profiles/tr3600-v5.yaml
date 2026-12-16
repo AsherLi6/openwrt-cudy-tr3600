@@ -1,0 +1,125 @@
+# TR3600 v5 mihomo profile template. NO SECRETS in this file.
+# After flashing: replace the placeholder proxy below with the real node
+# (LuCI -> Nikki -> Editor, or edit this file), then enable Nikki.
+# Device policy by source IP (DHCP static leases, MACs filled after flash):
+#   192.168.1.20 iPhone / 192.168.1.21 Watch : true global, all via node
+#   192.168.1.10 Mac                          : rule mode, CN direct
+#   anything else                             : all via node (fail-closed)
+
+mixed-port: 7890
+allow-lan: true
+mode: rule
+log-level: warning
+ipv6: false
+unified-delay: true
+tcp-concurrent: true
+
+profile:
+  store-selected: true
+  store-fake-ip: true
+
+# geodata preset into firmware at build time; auto-update afterwards
+geodata-mode: true
+geo-auto-update: true
+geo-update-interval: 24
+
+dns:
+  enable: true
+  listen: 0.0.0.0:1053
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+    - "push.apple.com"
+    - "geosite:cn"
+  default-nameserver:
+    - 223.5.5.5
+    - 223.6.6.6
+  proxy-server-nameserver:
+    - https://223.5.5.5/dns-query
+  nameserver:
+    - https://1.1.1.1/dns-query
+    - https://8.8.8.8/dns-query
+  nameserver-policy:
+    "geosite:private,cn":
+      - https://223.5.5.5/dns-query
+      - https://223.6.6.6/dns-query
+    "geosite:geolocation-!cn":
+      - https://1.1.1.1/dns-query
+      - https://8.8.8.8/dns-query
+  respect-rules: true
+
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  sniff:
+    HTTP:
+      ports: [80, 8080]
+      override-destination: true
+    TLS:
+      ports: [443, 8443]
+      override-destination: true
+    QUIC:
+      ports: [443, 8443]
+      override-destination: true
+
+proxies:
+  # PLACEHOLDER: replace every field with the real node after flashing.
+  - name: "NODE"
+    type: vless
+    server: example.com
+    port: 443
+    uuid: "00000000-0000-0000-0000-000000000000"
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: example.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: "PLACEHOLDER"
+      short-id: "00"
+
+proxy-groups:
+  # single node only: no auto-switch, no DIRECT fallback (no exit drift)
+  - name: "PROXY"
+    type: select
+    proxies:
+      - "NODE"
+
+sub-rules:
+  # iPhone/Watch: true global. Only QUIC is rejected (forces TCP),
+  # everything else, including third-party resources, goes via node.
+  iphone-global:
+    - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+    - MATCH,PROXY
+  # Mac: rule mode. Overseas-priority suffixes first so they can never
+  # be judged CN-direct, then CN direct, everything else via node.
+  mac-rule:
+    - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+    - DOMAIN-SUFFIX,google.com,PROXY
+    - DOMAIN-SUFFIX,youtube.com,PROXY
+    - DOMAIN-SUFFIX,chatgpt.com,PROXY
+    - DOMAIN-SUFFIX,openai.com,PROXY
+    - DOMAIN-SUFFIX,claude.ai,PROXY
+    - DOMAIN-SUFFIX,anthropic.com,PROXY
+    - DOMAIN-SUFFIX,github.com,PROXY
+    - DOMAIN-SUFFIX,githubusercontent.com,PROXY
+    - GEOSITE,cn,DIRECT
+    - GEOIP,CN,DIRECT,no-resolve
+    - MATCH,PROXY
+
+rules:
+  # LAN/private destinations always direct (router admin, upstream box)
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  # per-device policy
+  - SRC-IP-CIDR,192.168.1.20/32,SUB-RULE,iphone-global
+  - SRC-IP-CIDR,192.168.1.21/32,SUB-RULE,iphone-global
+  - SRC-IP-CIDR,192.168.1.10/32,SUB-RULE,mac-rule
+  # unknown device: all via node, never direct
+  - MATCH,PROXY
