@@ -1,0 +1,159 @@
+#!/bin/sh
+# TR3600 next-version first-boot preset (uci-defaults, runs once).
+# Alignment 2026-12-16: single SSID "TR3600" both bands; NO MAC
+# allowlist (Wi-Fi password decides who joins); NO admin-IP restriction
+# (admin password decides); only the Mac (static lease .10) gets rule
+# mode in the mihomo profile, every other device is global via node.
+# NOTE: the v5 uci-defaults original was not in the local preset copy,
+# so this script is newly written for the next version and is marked
+# UNVERIFIED against real hardware until the flash acceptance stage.
+# No secrets: temporary Wi-Fi key must be changed at first login;
+# root password and real node are set by the owner after flashing.
+
+# --- LAN address ---
+uci set network.lan.ipaddr='192.168.1.1'
+uci set network.lan.netmask='255.255.255.0'
+
+# --- IPv6 off at the source (exit has no IPv6; LAN IPv6 = leak path) ---
+uci set network.wan6.proto='none' 2>/dev/null
+uci set dhcp.lan.dhcpv6='disabled'
+uci set dhcp.lan.ra='disabled'
+uci set dhcp.lan.ndp='disabled'
+uci set dhcp.lan.ignore='0'
+
+# --- Wi-Fi: one SSID both bands, WPA2-PSK, NO MAC allowlist ---
+for iface in $(uci show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do
+	uci set wireless.$iface.ssid='TR3600'
+	uci set wireless.$iface.encryption='psk2'
+	uci set wireless.$iface.key='tr3600-change-me'
+	uci set wireless.$iface.macfilter='disable'
+	uci -q delete wireless.$iface.maclist
+	uci set wireless.$iface.disabled='0'
+done
+for dev in $(uci show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"); do
+	uci set wireless.$dev.disabled='0'
+done
+
+# --- DHCP static lease: Mac only (placeholder MAC, fill after flash
+# with the private MAC the Mac presents on SSID TR3600). All other
+# devices take normal DHCP leases and fall into global policy. ---
+uci -q delete dhcp.mac
+uci set dhcp.mac='host'
+uci set dhcp.mac.name='Mac'
+uci set dhcp.mac.mac='00:00:00:00:00:10'
+uci set dhcp.mac.ip='192.168.1.10'
+
+# --- Firewall: fail-closed ---
+# Review fix (stage2): locate zones by NAME, never by anonymous index
+# (@zone[0] is not guaranteed to be lan). lan input ACCEPT: admin page
+# reachable from any LAN device (password protects it), and UDP is
+# never eaten by an input DROP (voice packet-loss lesson 2026-12-10).
+# Only the lan->wan forwarding is deleted: if Nikki/mihomo stops, LAN
+# devices get no internet instead of leaking direct. Nikki installs
+# its own nft tproxy/redirect rules for proxied traffic.
+FAIL=0
+log_fail() { FAIL=1; logger -t tr3600-v6 "FAIL: $1"; echo "FAIL: $1" >> /etc/tr3600-v6-preset.log; }
+LAN_ZONE=""
+for z in $(uci show firewall | sed -n "s/^firewall\.\([^.=]*\)=zone$/\1/p"); do
+	[ "$(uci -q get firewall.$z.name)" = "lan" ] && LAN_ZONE="$z"
+done
+if [ -n "$LAN_ZONE" ]; then
+	uci set firewall.$LAN_ZONE.input='ACCEPT'
+	uci set firewall.$LAN_ZONE.output='ACCEPT'
+	uci set firewall.$LAN_ZONE.forward='REJECT'
+else
+	log_fail "lan zone not found by name; firewall zone settings skipped"
+fi
+# defaults section: verify type before touching it
+if [ "$(uci -q get firewall.@defaults[0])" = "defaults" ]; then
+	uci set firewall.@defaults[0].input='REJECT'
+	uci set firewall.@defaults[0].forward='REJECT'
+	uci set firewall.@defaults[0].flow_offloading='0'
+	uci set firewall.@defaults[0].flow_offloading_hw='0'
+else
+	log_fail "firewall defaults section not at @defaults[0]; defaults skipped"
+fi
+# Delete ONLY lan->wan forwarding sections, keep any others.
+for f in $(uci show firewall | sed -n "s/^firewall\.\([^.=]*\)=forwarding$/\1/p"); do
+	if [ "$(uci -q get firewall.$f.src)" = "lan" ] && [ "$(uci -q get firewall.$f.dest)" = "wan" ]; then
+		uci delete firewall.$f
+	fi
+done
+
+# --- DNS fail-closed: no dnsmasq fallback leak (review fix stage2) ---
+# If Nikki stops, client DNS landing on dnsmasq must NOT be forwarded
+# to a WAN upstream (router OUTPUT is not covered by deleting
+# lan->wan forwarding). So: dnsmasq gets no upstream at all
+# (noresolv + no server entries) and does not read resolv.conf from
+# WAN (peerdns=0). It then answers only local names / fails; business
+# DNS exists only inside mihomo (1053, hijacked by Nikki). Router's
+# own name resolution for system services is sacrificed on purpose:
+# fail-closed beats convenience; NTP uses IP-pinned config if needed.
+uci set dhcp.@dnsmasq[0].noresolv='1'
+uci -q delete dhcp.@dnsmasq[0].server
+uci set network.wan.peerdns='0'
+# Block router-OUTPUT DNS to WAN as a second layer (dnsmasq or any
+# local process): only mihomo's DoH (TCP 443 via node / CN DoH) and
+# bootstrap plain DNS inside mihomo rules remain. Plain 53/853 out
+# of the router itself is rejected.
+uci -q delete firewall.block_router_dns
+uci set firewall.block_router_dns='rule'
+uci set firewall.block_router_dns.name='Block-Router-DNS-Out'
+# no src zone = router's own OUTPUT traffic in fw4 rule semantics
+uci set firewall.block_router_dns.dest='wan'
+uci set firewall.block_router_dns.proto='tcp udp'
+uci set firewall.block_router_dns.dest_port='53 853'
+uci set firewall.block_router_dns.target='REJECT'
+
+
+# Block DoT (853 tcp+udp) so devices cannot bypass mihomo DNS.
+uci -q delete firewall.block_dot
+uci set firewall.block_dot='rule'
+uci set firewall.block_dot.name='Block-DoT-853'
+uci set firewall.block_dot.src='lan'
+uci set firewall.block_dot.dest='wan'
+uci set firewall.block_dot.proto='tcp udp'
+uci set firewall.block_dot.dest_port='853'
+uci set firewall.block_dot.target='REJECT'
+
+# Explicitly allow DNS (53 tcp+udp) into the router, where Nikki
+# hijacks it to mihomo FakeIP; without this, DNS can blackhole.
+uci -q delete firewall.allow_dns
+uci set firewall.allow_dns='rule'
+uci set firewall.allow_dns.name='Allow-DNS-53'
+uci set firewall.allow_dns.src='lan'
+uci set firewall.allow_dns.proto='tcp udp'
+uci set firewall.allow_dns.dest_port='53'
+uci set firewall.allow_dns.target='ACCEPT'
+
+# Explicitly allow LAN UDP input (tproxy path for voice traffic);
+# belt-and-braces on top of lan input ACCEPT.
+uci -q delete firewall.allow_lan_udp
+uci set firewall.allow_lan_udp='rule'
+uci set firewall.allow_lan_udp.name='Allow-LAN-UDP-Input'
+uci set firewall.allow_lan_udp.src='lan'
+uci set firewall.allow_lan_udp.proto='udp'
+uci set firewall.allow_lan_udp.target='ACCEPT'
+
+# No admin-IP restriction rule is created here on purpose
+# (alignment point 5: cancelled; it locked the owner out in v5).
+
+
+# --- Self-check: fail loudly in log, never silently half-apply ---
+# (review fix stage2: key-step failure detection)
+[ -n "$LAN_ZONE" ] && [ "$(uci -q get firewall.$LAN_ZONE.forward)" = "REJECT" ] || log_fail "lan forward != REJECT"
+for f in $(uci show firewall | sed -n "s/^firewall\.\([^.=]*\)=forwarding$/\1/p"); do
+	if [ "$(uci -q get firewall.$f.src)" = "lan" ] && [ "$(uci -q get firewall.$f.dest)" = "wan" ]; then
+		log_fail "lan->wan forwarding still present: $f"
+	fi
+done
+[ "$(uci -q get dhcp.mac.ip)" = "192.168.1.10" ] || log_fail "Mac static lease not written"
+[ "$(uci -q get dhcp.lan.dhcpv6)" = "disabled" ] && [ "$(uci -q get dhcp.lan.ra)" = "disabled" ] || log_fail "IPv6 dhcpv6/ra not disabled"
+[ "$(uci -q get dhcp.@dnsmasq[0].noresolv)" = "1" ] || log_fail "dnsmasq noresolv not set"
+[ "$FAIL" = "0" ] && echo "OK $(date)" >> /etc/tr3600-v6-preset.log
+
+uci commit network
+uci commit dhcp
+uci commit wireless
+uci commit firewall
+exit 0

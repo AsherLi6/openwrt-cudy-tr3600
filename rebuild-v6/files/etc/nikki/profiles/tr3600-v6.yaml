@@ -1,0 +1,177 @@
+# TR3600 next-version mihomo profile template. NO SECRETS in this file.
+# Alignment 2026-12-16 (nine points): single SSID "TR3600"; only the Mac
+# (DHCP static lease 192.168.1.10, bound by its MAC) uses rule mode;
+# every other device is true global via node. No MAC allowlist, no
+# admin-IP restriction (those live in uci-defaults, removed there).
+# Node is a placeholder: fill it with the local paste-and-parse tool
+# (node-paste-tool.html) which generates this file with the real node,
+# or edit the proxies block by hand. Never commit a filled copy.
+
+mixed-port: 7890
+allow-lan: true
+mode: rule
+log-level: warning
+ipv6: false
+unified-delay: true
+tcp-concurrent: true
+
+profile:
+  store-selected: true
+  store-fake-ip: true
+
+# GeoSite data ships in firmware; no GeoIP dependency anywhere in this
+# profile (firmware has no GeoIP.dat; v5 bug). Auto-update off so a
+# failed download can never break startup; update manually if needed.
+geodata-mode: true
+geo-auto-update: false
+
+# DNS three-way separation:
+# 1. default-nameserver: bootstrap only, resolves DoH hostnames.
+# 2. proxy-server-nameserver: resolves the NODE server domain only.
+# 3. nameserver / nameserver-policy: business domains, overseas via
+#    remote DoH through the node (respect-rules), CN/private via CN DoH.
+# direct-nameserver serves DIRECT-judged domains only.
+dns:
+  enable: true
+  listen: 0.0.0.0:1053
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+    - "+.lan"
+    - "+.local"
+    - "push.apple.com"
+    - "geosite:cn"
+    - "geosite:private"
+  default-nameserver:
+    - 223.5.5.5
+    - 223.6.6.6
+  proxy-server-nameserver:
+    - https://223.5.5.5/dns-query
+    - https://223.6.6.6/dns-query
+  direct-nameserver:
+    - https://223.5.5.5/dns-query
+    - https://223.6.6.6/dns-query
+  nameserver:
+    - https://1.1.1.1/dns-query
+    - https://8.8.8.8/dns-query
+  nameserver-policy:
+    "geosite:private,cn":
+      - https://223.5.5.5/dns-query
+      - https://223.6.6.6/dns-query
+    "+.anthropic.com,+.claude.ai,+.claude.com,+.claudeusercontent.com,+.claudemcpclient.com,+.claudemcpcontent.com":
+      - https://1.1.1.1/dns-query
+      - https://8.8.8.8/dns-query
+    "geosite:geolocation-!cn":
+      - https://1.1.1.1/dns-query
+      - https://8.8.8.8/dns-query
+  respect-rules: true
+
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  sniff:
+    HTTP:
+      ports: [80, 8080]
+      override-destination: true
+    TLS:
+      ports: [443, 8443]
+      override-destination: true
+    QUIC:
+      ports: [443, 8443]
+      override-destination: true
+
+proxies:
+  # PLACEHOLDER (syntactically valid, not a real node): replace every
+  # field with the real node via the local paste-and-parse tool.
+  - name: "NODE"
+    type: vless
+    server: example.com
+    port: 443
+    uuid: "00000000-0000-0000-0000-000000000000"
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: example.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      short-id: "00"
+
+proxy-groups:
+  # single node only: no auto-switch, no DIRECT fallback (no exit drift)
+  - name: "PROXY"
+    type: select
+    proxies:
+      - "NODE"
+
+sub-rules:
+  # Mac only: rule mode. Anthropic family pinned first (exact suffixes,
+  # no keyword matching), then overseas-priority suffixes, then CN
+  # direct (GEOSITE only, no GEOIP), everything else via node.
+  # Misjudgment can only lean overseas: unknown traffic matches
+  # MATCH,PROXY, never DIRECT.
+  mac-rule:
+    - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+    - AND,((NETWORK,UDP),(DST-PORT,3478)),PROXY
+    - AND,((NETWORK,UDP),(DST-PORT,5349)),PROXY
+    - AND,((NETWORK,UDP),(DST-PORT,123)),PROXY
+    # Anthropic family + companions (exact suffixes)
+    - DOMAIN-SUFFIX,anthropic.com,PROXY
+    - DOMAIN-SUFFIX,claude.ai,PROXY
+    - DOMAIN-SUFFIX,claude.com,PROXY
+    - DOMAIN-SUFFIX,claudeusercontent.com,PROXY
+    - DOMAIN-SUFFIX,claudemcpclient.com,PROXY
+    - DOMAIN-SUFFIX,claudemcpcontent.com,PROXY
+    - DOMAIN-SUFFIX,clau.de,PROXY
+    - DOMAIN-SUFFIX,hcaptcha.com,PROXY
+    - DOMAIN-SUFFIX,intercom.io,PROXY
+    - DOMAIN-SUFFIX,intercomcdn.com,PROXY
+    - DOMAIN,browser-intake-us5-datadoghq.com,PROXY
+    - DOMAIN,http-intake.logs.us5.datadoghq.com,PROXY
+    - DOMAIN-SUFFIX,datadoghq.com,PROXY
+    - DOMAIN-SUFFIX,sentry.io,PROXY
+    - DOMAIN-SUFFIX,statsig.com,PROXY
+    - DOMAIN-SUFFIX,statsigapi.net,PROXY
+    - DOMAIN-SUFFIX,withpersona.com,PROXY
+    - DOMAIN-SUFFIX,googleapis.com,PROXY
+    - DOMAIN-SUFFIX,gstatic.com,PROXY
+    # Anthropic IP range, for pure-IP connections the sniffer missed
+    - IP-CIDR,160.79.104.0/21,PROXY,no-resolve
+    # overseas priority
+    - DOMAIN-SUFFIX,google.com,PROXY
+    - DOMAIN-SUFFIX,youtube.com,PROXY
+    - DOMAIN-SUFFIX,chatgpt.com,PROXY
+    - DOMAIN-SUFFIX,openai.com,PROXY
+    - DOMAIN-SUFFIX,github.com,PROXY
+    - DOMAIN-SUFFIX,githubusercontent.com,PROXY
+    - GEOSITE,cn,DIRECT
+    - MATCH,PROXY
+
+rules:
+  # LAN/private destinations always direct (router admin, upstream box)
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  # CN DoH servers direct: with respect-rules, mihomo's own DoH dials
+  # follow rules; without this they fall into MATCH,PROXY (stage2 local
+  # test proved 223.5.5.5 dialled via PROXY). Overseas DoH (1.1.1.1/
+  # 8.8.8.8) intentionally stays on MATCH,PROXY via node.
+  - IP-CIDR,223.5.5.5/32,DIRECT,no-resolve
+  - IP-CIDR,223.6.6.6/32,DIRECT,no-resolve
+  # Mac (static lease .10) -> rule mode. SUB-RULE syntax: the match
+  # condition goes in parentheses, sub-rule name last (v5 had it reversed).
+  - SUB-RULE,(SRC-IP-CIDR,192.168.1.10/32),mac-rule
+  # Every other device: true global. QUIC rejected (forces TCP fallback);
+  # STUN/TURN (3478/5349) via node, not rejected (voice first; STUN through
+  # the proxy exposes only the exit IP, not the real one), NTP via node,
+  # everything else including third-party resources via node.
+  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,3478)),PROXY
+  - AND,((NETWORK,UDP),(DST-PORT,5349)),PROXY
+  - AND,((NETWORK,UDP),(DST-PORT,123)),PROXY
+  - MATCH,PROXY

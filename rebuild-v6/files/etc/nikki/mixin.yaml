@@ -1,0 +1,23 @@
+# TR3600 next-version mixin: locks safety defaults over any imported profile.
+# LuCI mixin options have higher priority than this file; the uci-defaults
+# preset sets the same values there. No secrets here.
+mode: rule
+ipv6: false
+allow-lan: true
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  respect-rules: true
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+    - "+.lan"
+    - "+.local"
+    - "push.apple.com"
+    - "geosite:cn"
+    - "geosite:private"
+sniffer:
+  enable: true
+  parse-pure-ip: true
