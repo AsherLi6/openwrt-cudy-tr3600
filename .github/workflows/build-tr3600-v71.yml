@@ -1,0 +1,264 @@
+name: Build TR3600 firmware v7.1 permfix (v7 config, pinned sources)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-tr3600-v71.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Checkout fork (config, overlay)
+        uses: actions/checkout@v4
+
+      - name: Unpack v7 bundle (hash-pinned, permission-normalized)
+        run: |
+          umask 0022
+          echo "c8c69dc96595c9a30268c5749607a4841440111cf83b3c1c54ca6a8fe2254dda  repo-push-v7.zip" | sha256sum -c -
+          unzip -oq repo-push-v7.zip && ls rebuild-v7
+          # ROOT CAUSE FIX: bundle dirs are 0770, files 0600/0660; cp -r under
+          # default umask narrowed /usr,/usr/lib to 0750, service accounts
+          # could not traverse, ubusd failed, first boot hung. Normalize all.
+          find rebuild-v7/files -type d -exec chmod 0755 {} +
+          find rebuild-v7/files -type f -exec chmod 0644 {} +
+          chmod 0755 rebuild-v7/files/etc/uci-defaults/* rebuild-v7/files/etc/init.d/* \
+            rebuild-v7/files/etc/hotplug.d/iface/* rebuild-v7/files/etc/udhcpc.user.d/* \
+            rebuild-v7/files/etc/tr3600-selfcheck.sh rebuild-v7/files/usr/lib/tr3600/*.sh
+          chmod 0600 rebuild-v7/files/etc/crontabs/root
+          # BUG FIX: zz-tr3600-v7 had 'exit 0' before sqm/travelmate/tr3600
+          # disable lines, making them unreachable. Remove that exit, append one.
+          python3 - <<'EOF'
+          import pathlib
+          f=pathlib.Path('rebuild-v7/files/etc/uci-defaults/zz-tr3600-v7')
+          lines=f.read_text().splitlines()
+          assert lines[167].strip()=='exit 0', lines[160:175]
+          del lines[167]
+          lines.append('exit 0')
+          f.write_text('\n'.join(lines)+'\n')
+          EOF
+          sh -n rebuild-v7/files/etc/uci-defaults/zz-tr3600-v7
+          grep -q "travelmate.global.trm_enabled='0'" rebuild-v7/files/etc/uci-defaults/zz-tr3600-v7
+          find rebuild-v7/files -printf '%m %p\n' | sort -k2 | tee overlay-modes.txt
+          ! awk '$1 !~ /^(755|644|600)$/ {print; bad=1} END{exit bad}' overlay-modes.txt
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
+            python3-setuptools rsync swig unzip zlib1g-dev file wget \
+            libelf-dev xz-utils curl squashfs-tools
+
+      # v2 base: OpenWrt master (kernel 6.18, backports 7.2, mt76 2026-12)
+      # + PR #25860 device support commits (pinned). Previous build used
+      # openwrt-25.12 + PR #24596 + hyqhyq3 patch, kernel 6.12.94,
+      # mt76 2026-03-19: AP beacon setup failed on both bands
+      # (hostapd: Failed to set beacon parameters, AP-DISABLED).
+      - name: Clone openwrt master and cherry-pick PR 25860
+        run: |
+          git init openwrt && cd openwrt
+          git remote add origin https://github.com/openwrt/openwrt.git
+          git fetch --depth 1 origin b1a5dd519a2a62de7b2103972f7fe102ef279925
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = b1a5dd519a2a62de7b2103972f7fe102ef279925
+          git config user.email "actions@github.com"
+          git config user.name "github-actions"
+          {
+            echo "master head: $(git rev-parse HEAD)"
+            grep KERNEL_PATCHVER target/linux/mediatek/Makefile
+            grep -E 'PKG_SOURCE_DATE|PKG_SOURCE_VERSION' package/kernel/mt76/Makefile
+          } | tee ../build-info.txt
+          git fetch --depth 20 origin pull/25860/head
+          test "$(git rev-parse FETCH_HEAD)" = 8b293e122608acc11b4d33c90d6a3f363e52aa36
+          echo "PR25860 head: $(git rev-parse FETCH_HEAD)" | tee -a ../build-info.txt
+          git cherry-pick 9c9d624dbd1a486e107872e7655753e2ebf33e16 \
+                          8b293e122608acc11b4d33c90d6a3f363e52aa36
+          git log --oneline -3 | tee -a ../build-info.txt
+          cat ../build-info.txt
+
+      # Nikki feed pinned to v1.27.0 commit (mihomo-meta v1.19.35)
+      - name: Add Nikki feed (pinned) and install feeds
+        working-directory: openwrt
+        run: |
+          cat > feeds.conf.default <<'EOF'
+          src-git packages https://github.com/openwrt/packages.git^6660c30523693f7c229b70366b642b6d54fa2082
+          src-git luci https://github.com/openwrt/luci.git^39d730bd1e6a32f8503e93ae5248e7ffdb13b86c
+          src-git routing https://github.com/openwrt/routing.git^06f43f313d14c0d836280a7a21d62cd926a1a90e
+          src-git telephony https://github.com/openwrt/telephony.git^06feffc2c154993f555b43756ef7db6dd7e58225
+          src-git video https://github.com/openwrt/video.git^dcc17f1e849233246aac8f3233e0a2e04213f993
+          src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git^2f47af550bc2562f103b4966f494e456b0e0b931
+          EOF
+          cat feeds.conf.default
+          scripts/feeds update -a
+          scripts/feeds install -a
+          ls feeds/nikki/nikki/Makefile feeds/nikki/luci-app-nikki/Makefile feeds/nikki/mihomo-meta/Makefile
+
+
+      - name: Clone Argon theme packages
+        working-directory: openwrt
+        run: |
+          git clone https://github.com/jerrykuku/luci-theme-argon.git package/luci-theme-argon
+          git -C package/luci-theme-argon checkout -q 2480bac3c54b6dddcbef463b7bb106230deac9ae
+          git clone https://github.com/jerrykuku/luci-app-argon-config.git package/luci-app-argon-config
+          git -C package/luci-app-argon-config checkout -q 9f096c916c16be8075610dd137d3b18982f81f1e
+          ls package/luci-theme-argon/Makefile package/luci-app-argon-config/Makefile
+
+      # Preset mihomo geodata so first boot works before any download.
+      # Download failure must fail the build, never ship without them.
+      - name: Download mihomo geodata into overlay
+        run: |
+          set -e
+          mkdir -p "$GITHUB_WORKSPACE/rebuild-v7/files/etc/nikki/run"
+          curl -fL --retry 3 -o "$GITHUB_WORKSPACE/rebuild-v7/files/etc/nikki/run/geoip.metadb" \
+            https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb
+          curl -fL --retry 3 -o "$GITHUB_WORKSPACE/rebuild-v7/files/etc/nikki/run/geosite.dat" \
+            https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat
+          ls -la "$GITHUB_WORKSPACE/rebuild-v7/files/etc/nikki/run/"
+          test -s "$GITHUB_WORKSPACE/rebuild-v7/files/etc/nikki/run/geoip.metadb"
+          test -s "$GITHUB_WORKSPACE/rebuild-v7/files/etc/nikki/run/geosite.dat"
+          ls -la "$GITHUB_WORKSPACE/rebuild-v7/files/etc/nikki/run/" | tee -a build-info.txt
+          sha256sum "$GITHUB_WORKSPACE/rebuild-v7/files/etc/nikki/run/"* | tee -a build-info.txt
+          echo "geosite.dat source: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat" | tee -a build-info.txt
+          stat -c "geosite.dat bytes: %s" "$GITHUB_WORKSPACE/rebuild-v7/files/etc/nikki/run/geosite.dat" | tee -a build-info.txt
+
+      - name: Install config seed and files overlay
+        working-directory: openwrt
+        run: |
+          cp "$GITHUB_WORKSPACE/rebuild-v7/config.seed" .config
+          mkdir -p files
+          umask 0022
+          cp -a "$GITHUB_WORKSPACE/rebuild-v7/files/." files/
+          # Permission assertions on the exact tree that enters the image
+          for d in files files/etc files/usr files/usr/lib files/usr/lib/tr3600 files/etc/nikki; do
+            test "$(stat -c %a "$d")" = 755 || { echo "BAD DIR MODE $d $(stat -c %a "$d")"; exit 1; }
+          done
+          test -x files/etc/uci-defaults/zz-tr3600-v7
+          test -x files/etc/init.d/tr3600
+          test -s files/etc/nikki/run/geoip.metadb
+          test -s files/etc/nikki/run/geosite.dat
+          test -s files/etc/nikki/profiles/tr3600-v7.yaml
+          make defconfig
+          grep -E 'CONFIG_PACKAGE_(luci-app-nikki|nikki|mihomo-meta|luci-i18n-nikki)' .config || true
+          grep -q 'CONFIG_TARGET_mediatek_filogic_DEVICE_cudy_tr3600-v1=y' .config
+          for p in travelmate luci-app-travelmate sqm-scripts luci-app-sqm kmod-sched-cake kmod-ifb tc-tiny luci luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn \
+                   luci-i18n-package-manager-zh-cn luci-i18n-nikki-zh-cn \
+                   luci-app-nikki nikki mihomo-meta kmod-nft-tproxy kmod-nf-tproxy \
+                   kmod-inet-diag kmod-nft-socket kmod-dummy kmod-tun yq ca-bundle curl \
+                   dnsmasq-full nlbwmon luci-app-nlbwmon watchcat luci-app-watchcat luci-theme-argon; do
+            grep -q "CONFIG_PACKAGE_${p}=y" .config || { echo "MISSING CONFIG_PACKAGE_${p}=y"; exit 1; }
+          done
+          echo "config check OK"
+
+      - name: Validate v7 overlay (secrets, shell, rules)
+        run: |
+          set -e
+          ! grep -RInE 'atlascapture|stytch|brunhild' rebuild-v7/files/etc/nikki/mixin.yaml
+          grep -q '10.203.77.1' rebuild-v7/files/etc/nikki/mixin.yaml
+          grep -q 'MATCH,REJECT' rebuild-v7/files/etc/nikki/mixin.yaml
+          grep -q 'DST-PORT,443.*PROXY' rebuild-v7/files/etc/nikki/profiles/tr3600-v7.yaml
+          ! grep -RInE '(subscription|subscribe)[^ ]*https?://|uuid: "[0-9a-f]{8}-[0-9a-f-]{27}[1-9a-f]' rebuild-v7/files/etc/nikki/profiles/tr3600-v7.yaml
+          for f in $(find rebuild-v7/files -type f \( -name '*.sh' -o -path '*uci-defaults*' -o -path '*init.d*' -o -path '*hotplug*' \)); do sh -n "$f"; done
+          python3 -c "import yaml,glob; [yaml.safe_load(open(f)) for f in glob.glob('rebuild-v7/files/etc/nikki/**/*.yaml',recursive=True)]; print('yaml ok')"
+          echo "overlay validation OK" | tee -a build-info.txt
+
+      - name: Mihomo v1.19.35 config test
+        run: |
+          set -e
+          curl -fL --retry 3 -o /tmp/mihomo.gz https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-amd64-v1.19.35.gz
+          gzip -dc /tmp/mihomo.gz > /tmp/mihomo; chmod +x /tmp/mihomo; /tmp/mihomo -v | tee -a build-info.txt
+          mkdir -p /tmp/mihomo-test; cp rebuild-v7/files/etc/nikki/profiles/tr3600-v7.yaml /tmp/mihomo-test/config.yaml
+          cp rebuild-v7/files/etc/nikki/run/geosite.dat /tmp/mihomo-test/ 2>/dev/null || true
+          /tmp/mihomo -t -d /tmp/mihomo-test -f /tmp/mihomo-test/config.yaml | tee -a build-info.txt
+
+      - name: Simulate component bugs (offline)
+        run: |
+          set -e
+          test $(grep -c REJECT rebuild-v7/files/etc/nikki/mixin.yaml) -ge 82
+          grep -q "enabled '0'" rebuild-v7/files/etc/config/sqm
+          grep -q "option enabled '0'" rebuild-v7/files/etc/config/tr3600
+          grep -q "trm_enabled='0'" rebuild-v7/files/etc/uci-defaults/zz-tr3600-v7
+          grep -q "network.wwan.auto='0'" rebuild-v7/files/etc/uci-defaults/zz-tr3600-v7
+          echo "simulation checks OK" | tee -a build-info.txt
+
+      - name: Cache downloaded sources
+        uses: actions/cache@v4
+        with:
+          path: openwrt/dl
+          key: tr3600-v7-dl-${{ hashFiles('rebuild-v7/config.seed') }}
+          restore-keys: |
+            tr3600-v7-dl-
+
+      - name: Download sources
+        working-directory: openwrt
+        run: make -j"$(nproc)" download
+
+      - name: Build firmware
+        working-directory: openwrt
+        run: |
+          make -j"$(nproc)" || make -j1 V=s
+
+      - name: Verify manifest contains required packages
+        working-directory: openwrt
+        run: |
+          MANIFEST=$(ls bin/targets/mediatek/filogic/*.manifest)
+          echo "manifest: $MANIFEST"
+          cat "$MANIFEST"
+          for p in travelmate luci-app-travelmate sqm-scripts luci-app-sqm kmod-sched-cake kmod-ifb tc-tiny luci luci-base luci-mod-admin-full luci-mod-network \
+                   luci-mod-status luci-mod-system luci-theme-bootstrap \
+                   luci-app-firewall luci-app-package-manager uhttpd rpcd \
+                   luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn \
+                   luci-i18n-package-manager-zh-cn luci-i18n-nikki-zh-cn \
+                   luci-app-nikki nikki mihomo-meta kmod-nft-tproxy kmod-nf-tproxy \
+                   kmod-inet-diag kmod-nft-socket kmod-dummy kmod-tun yq ca-bundle curl ip-full firewall4 dnsmasq-full \
+                   kmod-mt7990-firmware nlbwmon luci-app-nlbwmon watchcat luci-app-watchcat luci-theme-argon; do
+            grep -q "^${p} - " "$MANIFEST" || { echo "MISSING IN MANIFEST: $p"; exit 1; }
+          done
+          grep -E '^(kmod-mt76|kmod-mac80211|kernel) - ' "$MANIFEST" | tee -a ../build-info.txt
+          echo "manifest check OK"
+
+      - name: Verify rootfs permissions (first-boot gate)
+        run: |
+          set -e
+          ROOT=$(ls -d openwrt/build_dir/target-*/root-mediatek)
+          echo "rootfs: $ROOT"
+          for d in usr usr/lib etc etc/config etc/nikki; do
+            m=$(stat -c %a "$ROOT/$d"); echo "$m $d"
+            test "$m" = 755 || { echo "BAD ROOTFS DIR MODE $d $m"; exit 1; }
+          done
+          test -r "$ROOT/etc/passwd" && test -r "$ROOT/etc/group"
+          # every dir must be traversable by service accounts except /root
+          find "$ROOT" -type d ! -perm -o+x ! -path "$ROOT/root" ! -path "$ROOT/root/*" -print > /tmp/bad-dirs.txt
+          if [ -s /tmp/bad-dirs.txt ]; then echo "NON-TRAVERSABLE DIRS:"; cat /tmp/bad-dirs.txt; exit 1; fi
+          test -x "$ROOT/etc/uci-defaults/zz-tr3600-v7"
+          test -x "$ROOT/etc/init.d/tr3600"
+          grep -q "travelmate.global.trm_enabled='0'" "$ROOT/etc/uci-defaults/zz-tr3600-v7"
+          tail -n 3 "$ROOT/etc/uci-defaults/zz-tr3600-v7"
+          echo "rootfs permission gate OK" | tee -a build-info.txt
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p out
+          cp openwrt/bin/targets/mediatek/filogic/*cudy_tr3600-v1*squashfs-sysupgrade.bin out/
+          cp openwrt/bin/targets/mediatek/filogic/*cudy_tr3600-v1*initramfs-kernel.bin out/ || true
+          cp openwrt/bin/targets/mediatek/filogic/*.manifest out/
+          cp build-info.txt out/
+          strings out/*sysupgrade.bin | grep -E 'atlascapture|stytch.com|brunhild' && exit 1 || true; cd out && sha256sum * > sha256sums && cat sha256sums && ls -la
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tr3600-firmware-v71-permfix
+          path: out/
+          retention-days: 90
