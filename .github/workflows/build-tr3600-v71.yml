@@ -45,7 +45,8 @@ jobs:
           sh -n rebuild-v7/files/etc/uci-defaults/zz-tr3600-v7
           grep -q "travelmate.global.trm_enabled='0'" rebuild-v7/files/etc/uci-defaults/zz-tr3600-v7
           find rebuild-v7/files -printf '%m %p\n' | sort -k2 | tee overlay-modes.txt
-          ! awk '$1 !~ /^(755|644|600)$/ {print; bad=1} END{exit bad}' overlay-modes.txt
+          awk '$1 !~ /^(755|644|600)$/ {print; bad=1} END{exit bad}' overlay-modes.txt
+          echo "overlay permission gate OK"
 
       - name: Free disk space
         run: |
